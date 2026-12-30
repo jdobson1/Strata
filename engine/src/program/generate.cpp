@@ -7825,6 +7825,23 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
+        // plan v0.3 P6: the pack may carry tensors shape-only (the GGUF form serves them under --native);
+        // skip them here so the weight loader does not demand their bytes (see the row check in weights.cpp)
+        if (native_pack) {
+            std::FILE* idx = std::fopen((o.pack + "/index.txt").c_str(), "rb");
+            if (idx) {
+                char line[1024];
+                while (std::fgets(line, sizeof line, idx)) {
+                    if (line[0] == '#') continue;
+                    char nm[256] = {0};
+                    unsigned long long dst_bytes = 0;
+                    // name file kind src_off src_bytes dst_off dst_bytes ...
+                    if (std::sscanf(line, "%255s %*d %*d %*llu %*llu %*llu %llu", nm, &dst_bytes) == 2 && dst_bytes == 0)
+                        skip.insert(nm);
+                }
+                std::fclose(idx);
+            }
+        }
         // STRATA_HC_Q8=1: the layers' hyper-connection down / up projections live only as Q8_0 (dual-Q8 GGUF pairs on HIP,
         // or quantized from the pack file on single-GPU BF16 packs), so their redundant BF16 copy is not loaded.
         // X1 (#9864): on HIP layer-split, also skip redundant BF16 copies for dual-Q8_0 HC pairs (+608 MiB across 2 GPUs;

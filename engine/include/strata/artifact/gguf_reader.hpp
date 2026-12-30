@@ -1074,6 +1074,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
         for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        g.last_layer_full = (v->items[(size_t) (g.n_layers - 1)].u != 0);
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {

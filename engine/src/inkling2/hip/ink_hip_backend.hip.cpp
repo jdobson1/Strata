@@ -7664,7 +7664,9 @@ private:
                 const int mt = (B >= 1024) ? 8 : ((B >= 256) ? 4 : ((B >= 64) ? 2 : 1));
                 const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, mt);
                 const dim3 g2((D + 127) / 128, c_.n_experts, mt);
-                if (B >= 64) {
+                if (B >= 64 && mem_info_.gen != AmdGen::Rdna4) {
+                    // RDNA4 (gfx120x) is excluded: the _128 grouped-MoE WMMA path (m_tiles fan-out)
+                    // returns NaN there. The small-B kernels below are correct at any B.
                     k_moe_grouped_w13_situ_wmma_128<<<g13, 256, 0, peer_stream_>>>(
                         p_exps, p_off, p_btk, p_x, p_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                     k_moe_grouped_w2_wmma_128<<<g2, 256, 0, peer_stream_>>>(

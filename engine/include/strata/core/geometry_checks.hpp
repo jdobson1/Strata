@@ -41,8 +41,8 @@ static_assert(g.n_expert % 32 == 0 && g.n_expert >= 32 && g.n_expert <= 512,
               "geometry: expert_count must be a multiple of 32 up to 512 (router: one lane per 32 experts)");
 static_assert(g.n_expert_used >= 1 && g.n_expert_used <= 16 && g.n_expert_used <= g.n_expert,
               "geometry: expert_used_count must be 1..16");
-static_assert(g.n_layers % g.qsa_interval == 0 && g.n_layers >= g.qsa_interval,
-              "geometry: block_count must be a multiple of full_attention_interval");
+static_assert((g.n_layers % g.qsa_interval == 0 || g.last_layer_full) && g.n_layers >= g.qsa_interval,
+              "geometry: block_count must be a multiple of full_attention_interval, or the final layer full");
 
 // ---- derived fields written out in the header must agree
 static_assert(g.ssm_conv_channels == 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_state_size * g.ssm_v_heads,

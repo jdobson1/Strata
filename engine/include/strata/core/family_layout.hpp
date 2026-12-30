@@ -102,7 +102,14 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
     if (g.ssm_v_heads % g.ssm_k_heads) return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
-    if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
+    // Qwen4-35B-A3B carries 41 blocks with full attention on 3,7,...,39 and on the final layer 40
+    // (GGUF compress_ratios[40] = 4), so the count need not divide the interval when the last layer is full.
+    if (g.n_layers % g.qsa_interval) {
+        const MetaValue* cr = meta.get(p + "attention.compress_ratios");
+        if (!cr || cr->type != strata::MetaType::ARRAY || cr->count < (uint64_t) g.n_layers ||
+            cr->items[(size_t) (g.n_layers - 1)].u == 0)
+            return bad("the layer count is not a multiple of full_attention_interval");
+    }
     return true;
 }
 

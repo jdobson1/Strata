@@ -44,6 +44,7 @@ struct ModelGeometry {
     int64_t idx_key_dim = 128;      ///< attention.indexer.key_length
     int64_t idx_block = 4;          ///< the non-zero attention.compress_ratios entry: one pooled key per 4 cells
     int64_t idx_top_k = 2048;       ///< attention.indexer.top_k: cells of selection budget
+    bool last_layer_full = false;   ///< model's final layer is full attention (Qwen4-35B-A3B compress_ratios[40]=4)
 
     // gated residual, on every layer
     int64_t hc = 4;                 ///< hyper_connection.count
@@ -63,7 +64,7 @@ struct ModelGeometry {
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
     constexpr int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
-    constexpr int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
+    constexpr int64_t n_qsa_layers() const { return n_layers / qsa_interval + (last_layer_full ? 1 : 0); }
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
@@ -86,6 +87,7 @@ namespace strata::core {
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
+    if (layer == g.n_layers - 1 && g.last_layer_full) return true;
     return layer % g.qsa_interval == g.qsa_interval - 1;
 }
 
