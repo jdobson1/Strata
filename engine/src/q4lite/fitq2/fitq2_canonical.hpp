@@ -32,17 +32,39 @@ struct CanonicalSource {
     std::string fitq_name;     // manifest key of the source tensor
     bool transpose = false;    // FITQ [K, N]  -> canonical [N, K]
     int  conv1d_channels = 0;  // >0: FITQ [C, 1, D] -> canonical [D, C] (ssm_conv1d.weight)
+    int  row_offset = -1;      // >=0: take rows [row_offset, row_offset + row_count) of a fused record
+    int  row_count = 0;        //      (indexer.index_qk_proj: q = 512 rows, k = 128 rows) before transposing
 };
 
 // Resolve "blk.<N>.<suffix>" / "output.weight" / "token_embd.weight".
 inline bool canonical_source(const std::string& canonical, CanonicalSource& out) {
     out = CanonicalSource{};
+    struct Entry { const char* canon; const char* fitq; bool tr; int conv; int roff; int rcnt; };
+    // Non-layer tensors (the model-level hyper-connection mixer + lm_head + PLE block).
+    static const Entry kTop[] = {
+        {nullptr, nullptr, false, 0, -1, 0}
+    };
+    (void)kTop;
     if (canonical == "output.weight") {
         out.fitq_name = "lm_head.weight";
         return true;
     }
     if (canonical == "token_embd.weight") {
         out.fitq_name = "model.language_model.embed_tokens.weight";
+        return true;
+    }
+    if (canonical == "output_hc_down.weight") {
+        out.fitq_name = "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight";
+        out.transpose = true;
+        return true;
+    }
+    if (canonical == "output_hc_up.weight") {
+        out.fitq_name = "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight";
+        out.transpose = true;
+        return true;
+    }
+    if (canonical == "output_hc_norm.weight") {
+        out.fitq_name = "model.language_model.hyper_connection_mixer.hc_norm.weight";
         return true;
     }
     if (canonical.rfind("blk.", 0) != 0) return false;
@@ -52,36 +74,57 @@ inline bool canonical_source(const std::string& canonical, CanonicalSource& out)
     for (char c : layer) if (c < '0' || c > '9') return false;
     const std::string suffix = canonical.substr(dot + 1);
     const std::string p = "model.language_model.layers." + layer + ".";
-    struct Entry { const char* canon; const char* fitq; bool tr; int conv; };
     static const Entry kMap[] = {
-        {"attn_qkv.weight",     "linear_attn.in_proj_qkv.weight",  true,  0},
-        {"attn_gate.weight",    "linear_attn.in_proj_z.weight",    true,  0},
-        {"ssm_out.weight",      "linear_attn.out_proj.weight",     true,  0},
-        {"ssm_conv1d.weight",   "linear_attn.conv1d.weight",       false, 8192},
-        {"ssm_a",               "linear_attn.A_log",               false, 0},
-        {"ssm_dt.bias",         "linear_attn.dt_bias",             false, 0},
-        {"ssm_alpha.weight",    "linear_attn.in_proj_a.weight",    true,  0},
-        {"ssm_beta.weight",     "linear_attn.in_proj_b.weight",    true,  0},
-        {"ssm_norm.weight",     "linear_attn.norm.weight",         false, 0},
-        {"ffn_gate_inp.weight", "mlp.gate.weight",                 true,  0},
-        {"ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", true, 0},
-        {"ffn_up_shexp.weight",   "mlp.shared_expert.up_proj.weight",   true, 0},
-        {"ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", true, 0},
-        {"ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight",  false, 0},
-        {"hc_attn_norm.weight",  "attn_hyper_connection.hc_norm.weight",            false, 0},
-        {"hc_attn_down.weight",  "attn_hyper_connection.input_mix_weight_down.weight", true, 0},
-        {"hc_attn_up.weight",    "attn_hyper_connection.input_mix_weight_up.weight",   true, 0},
-        {"hc_attn_inject.weight","attn_hyper_connection.block_inject_weight.weight",   true, 0},
-        {"hc_ffn_norm.weight",   "mlp_hyper_connection.hc_norm.weight",             false, 0},
-        {"hc_ffn_down.weight",   "mlp_hyper_connection.input_mix_weight_down.weight", true, 0},
-        {"hc_ffn_up.weight",     "mlp_hyper_connection.input_mix_weight_up.weight",   true, 0},
-        {"hc_ffn_inject.weight", "mlp_hyper_connection.block_inject_weight.weight",   true, 0},
+        // GDN (linear attention) layers
+        {"attn_qkv.weight",     "linear_attn.in_proj_qkv.weight",  true,  0, -1, 0},
+        {"attn_gate.weight",    "linear_attn.in_proj_z.weight",    true,  0, -1, 0},
+        {"ssm_out.weight",      "linear_attn.out_proj.weight",     true,  0, -1, 0},
+        {"ssm_conv1d.weight",   "linear_attn.conv1d.weight",       false, 8192, -1, 0},
+        {"ssm_a",               "linear_attn.A_log",               false, 0, -1, 0},
+        {"ssm_dt.bias",         "linear_attn.dt_bias",             false, 0, -1, 0},
+        {"ssm_alpha.weight",    "linear_attn.in_proj_a.weight",    true,  0, -1, 0},
+        {"ssm_beta.weight",     "linear_attn.in_proj_b.weight",    true,  0, -1, 0},
+        {"ssm_norm.weight",     "linear_attn.norm.weight",         false, 0, -1, 0},
+        // QSA (full attention + indexer) layers; the indexer q/k projection is fused (q 512 + k 128 rows)
+        {"attn_q.weight",       "self_attn.q_proj.weight",         true,  0, -1, 0},
+        {"attn_k.weight",       "self_attn.k_proj.weight",         true,  0, -1, 0},
+        {"attn_v.weight",       "self_attn.v_proj.weight",         true,  0, -1, 0},
+        {"attn_output.weight",  "self_attn.o_proj.weight",         true,  0, -1, 0},
+        {"attn_q_norm.weight",  "self_attn.q_norm.weight",         false, 0, -1, 0},
+        {"attn_k_norm.weight",  "self_attn.k_norm.weight",         false, 0, -1, 0},
+        {"indexer.q_proj.weight", "self_attn.indexer.index_qk_proj.weight", true, 0, 0, 512},
+        {"indexer.k_proj.weight", "self_attn.indexer.index_qk_proj.weight", true, 0, 512, 128},
+        {"indexer.q_norm.weight", "self_attn.indexer.q_layernorm.weight", false, 0, -1, 0},
+        {"indexer.k_norm.weight", "self_attn.indexer.k_layernorm.weight", false, 0, -1, 0},
+        // shared (all layers)
+        {"ffn_gate_inp.weight", "mlp.gate.weight",                 true,  0, -1, 0},
+        {"ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", true, 0, -1, 0},
+        {"ffn_up_shexp.weight",   "mlp.shared_expert.up_proj.weight",   true, 0, -1, 0},
+        {"ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", true, 0, -1, 0},
+        {"ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight",  false, 0, -1, 0},
+        {"hc_attn_norm.weight",  "attn_hyper_connection.hc_norm.weight",             false, 0, -1, 0},
+        {"hc_attn_down.weight",  "attn_hyper_connection.input_mix_weight_down.weight", true, 0, -1, 0},
+        {"hc_attn_up.weight",    "attn_hyper_connection.input_mix_weight_up.weight",   true, 0, -1, 0},
+        {"hc_attn_inject.weight","attn_hyper_connection.block_inject_weight.weight",   true, 0, -1, 0},
+        {"hc_ffn_norm.weight",   "mlp_hyper_connection.hc_norm.weight",             false, 0, -1, 0},
+        {"hc_ffn_down.weight",   "mlp_hyper_connection.input_mix_weight_down.weight", true, 0, -1, 0},
+        {"hc_ffn_up.weight",     "mlp_hyper_connection.input_mix_weight_up.weight",   true, 0, -1, 0},
+        {"hc_ffn_inject.weight", "mlp_hyper_connection.block_inject_weight.weight",   true, 0, -1, 0},
+        // PLE block (lives on layer 1 in the canonical layout)
+        {"ple_key.weight",       "ple.key_proj.weight",            true,  0, -1, 0},
+        {"ple_value.weight",     "ple.value_proj.weight",          true,  0, -1, 0},
+        {"ple_conv1d.weight",    "ple.conv1d.weight",              false, 8192, -1, 0},
+        {"ple_norm_conv.weight","ple.norm_conv.weight",            false, 0, -1, 0},
+        {"ple_norm_key.weight", "ple.norm_key.weight",             false, 0, -1, 0},
+        {"ple_norm_query.weight","ple.norm_query.weight",          false, 0, -1, 0},
     };
     for (const Entry& e : kMap) {
         if (suffix == e.canon) {
             out.fitq_name = p + e.fitq;
             out.transpose = e.tr;
             out.conv1d_channels = e.conv;
+            out.row_offset = e.roff;
+            out.row_count = e.rcnt;
             return true;
         }
     }
@@ -211,6 +254,20 @@ inline bool decode_canonical_f32(const Fitq2ModelArchive& ar, const std::string&
             return true;
         }
         const size_t r = (size_t)rec.shape[0], c = (size_t)rec.shape[1];
+        // Fused records: take a row block (indexer.index_qk_proj: q rows 0..512, k rows 512..640).
+        const float* sp = src.data();
+        size_t rr = r;
+        std::vector<float> sliced;
+        if (cs.row_offset >= 0) {
+            if ((size_t)(cs.row_offset + cs.row_count) > r) {
+                err = "row slice out of range for " + canonical;
+                return false;
+            }
+            sliced.assign(src.begin() + (size_t)cs.row_offset * c,
+                          src.begin() + (size_t)(cs.row_offset + cs.row_count) * c);
+            sp = sliced.data();
+            rr = (size_t)cs.row_count;
+        }
         if (cs.conv1d_channels > 0 && rec.shape.size() == 3) {
             // [C, 1, D] -> canonical [D, C]
             const size_t C = (size_t)rec.shape[0], D = (size_t)rec.shape[2];
@@ -223,16 +280,16 @@ inline bool decode_canonical_f32(const Fitq2ModelArchive& ar, const std::string&
             return true;
         }
         if (cs.transpose) {
-            // FITQ [rows, cols] -> canonical [cols, rows]
-            out.assign(r * c, 0.f);
-            for (size_t i = 0; i < r; ++i)
+            // FITQ [rr, cols] -> canonical [cols, rr]
+            out.assign(rr * c, 0.f);
+            for (size_t i = 0; i < rr; ++i)
                 for (size_t j = 0; j < c; ++j)
-                    out[j * r + i] = src[i * c + j];
-            canon_shape = { (int64_t)c, (int64_t)r };
+                    out[j * rr + i] = sp[i * c + j];
+            canon_shape = { (int64_t)c, (int64_t)rr };
             return true;
         }
-        canon_shape = { (int64_t)r, (int64_t)c };
-        out = std::move(src);
+        canon_shape = { (int64_t)rr, (int64_t)c };
+        if (cs.row_offset >= 0) out = std::move(sliced); else out = std::move(src);
         return true;
     } catch (const std::exception& e) {
         err = e.what();
