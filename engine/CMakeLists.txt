@@ -331,6 +331,16 @@ add_executable(strata-dequant src/artifact/dequant.cpp)
 target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
+
+# FITQ v2 (safetensors + fitq_manifest.json) host reader for the q4_lite (Qwen4) geometry:
+# vendored warpgrid reference headers (src/q4lite/fitq2) + the fitq2_dump probe.
+add_executable(strata-fitq2 src/q4lite/fitq2/fitq2_dump.cpp)
+target_include_directories(strata-fitq2 PRIVATE src/q4lite/fitq2)
+target_compile_definitions(strata-fitq2 PRIVATE WARPGRID_METAL)
+# FITQ v2 dense pack writer (dense.bin + index.txt, no GGML dependency)
+add_executable(strata-fitq2-pack src/q4lite/fitq2/fitq2_pack.cpp)
+target_include_directories(strata-fitq2-pack PRIVATE src/q4lite/fitq2)
+target_compile_definitions(strata-fitq2-pack PRIVATE WARPGRID_METAL)
 if(STRATA_BUILD_TESTS)
   add_executable(qsa_topk_policy_test tests/core/qsa_topk_policy_test.cpp)
   target_include_directories(qsa_topk_policy_test PRIVATE include)
