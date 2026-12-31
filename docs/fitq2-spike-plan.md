@@ -126,3 +126,36 @@ Non-layer: `lm_head.weight` → head; `model.language_model.embed_tokens.weight`
   the engine wants the PLE table from --ple-gguf (per_layer_token_embd.weight) and the experts
   from a native source (native_experts.txt fmt ids = ggml types). token_embd.weight (int8row)
   also still needs a decoder.
+
+## P2.3 — what the engine needs next (expert + PLE seams)
+
+Engine check with the dense-only pack (`--pack ... --no-ple`):
+`4422 MiB of weights loaded ... (0 canonical tensors skipped)` → then
+`ArenaExpertSource: cannot open <pack>/experts.bin`.
+
+Expert seams (all in the fork):
+
+- `expert_layout.hpp` `ExpertLayout` + `NativeFmt` (`native_expert.hpp`): per layer `gu_type`/`d_type`
+  (ggml type ids, or the synthetic `kNativeTypeQ4s = 150`), blob offsets, per-row bytes, act sizes.
+- `expert_layout.cpp` parses `native_experts.txt`; v6 = `sk <layer> <expert> <gu_code> <dn_code> <dn_off>
+  <body_bytes> [sxd_off]` (per-expert Q4S slabs: 256-B `Q4sBlobHeader` + raw body, `q4s_header.hpp`).
+  That v6/sk per-expert-header pattern is the template for FITQ (per-expert codes differ!).
+- FITQ expert facts: 40 layers x 256 experts; per expert `...mlp.experts.E.gate_up` [1024,2048] and
+  `.down` [2048,512]; codes mixed per expert (fq2p5 42%, fq3 33%, fq2 16%, fq1p75/fq3p5/fq1p5 rest);
+  every packed tensor has parts `streams`, `s_row`, `out_signs` + shared `sign_in` (per layer, per matrix);
+  rot_in/rot_out = 128; `unit` per tensor; code table `FITQ2_CODE_TABLE` in `fitq2_format.hpp`
+  (families v16_lin/v16_tern/u4_v8/q2/q3/q4/plain8, code_ids 20050..20065).
+- warpgrid's layer bundle: `Qwen4FitqPackedLayerExperts` (fitq2_loader.hpp): `gu_streams` (concatenated over
+  experts) + `gu_srow`, `gu_out_signs`, `gu_in_signs` (shared), `dn_*`, and `descs[256]`
+  (`Qwen4FitqExpertDesc`: stream/srow/sign offsets, code id, words, unit).  That is the per-layer
+  payload an engine expert blob wants; kernels: `rocm/kernels_fitq.hip`
+  (`launch_fitq2_qwen4_moe_bf16`, `dispatch_fitq2_packed_linear`, `fitq2_unrotate_bf16_kernel`).
+- Kernel ports needed: `engine/src/kernels/cuda/q4s_expert.cu` (Q4S MoE path, the closest template) and
+  `engine/src/kernels/cpu/{native_expert.cpp,q4s_cpu.cpp}` (CPU pool).
+- PLE: engine wants `--ple-gguf` holding `per_layer_token_embd.weight`; FITQ stores the n-gram table as
+  `ple.ple_embedding.ngram_embedding.shard_0..127` ([1250028,128] exact) + `layer_multipliers[3]`,
+  `ngram_heads_offsets[16]`, `ngram_heads_vocab_sizes[16]`; the lookup (h2/h3 hash, 16 heads, shard/row)
+  is implemented in `fitq2_loader.hpp` (`ple_lookup_bf16`).  Two ways: materialise a PLE GGUF from the
+  shards, or add a FITQ PLE reader to the engine.
+- `token_embd.weight`: FITQ `embed_tokens` is int8row; decode to BF16 and append to the dense pack
+  (warpgrid: `fitq_embed_int8row_bf16_kernel`; host decode in fitq2_format.hpp).
