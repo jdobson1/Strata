@@ -8,6 +8,7 @@
 
 #include "fitq2_loader.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,56 @@ using ::ink::fitq2::lookup_by_id;
 using ::ink::fitq2::packed_stream_bytes;
 using ::ink::fitq2::reconstruct_unrotated_f32;
 
+// llama.cpp HF->GGUF conversion transforms (conversion/qwen.py: Qwen3NextModel +
+// _LinearAttentionVReorderBase, with linear_num_key_heads 16, linear_num_value_heads 32,
+// linear_key_head_dim 128, linear_value_head_dim 128).
+enum Xform {
+    XF_NONE = 0,
+    XF_ADD1,      // norm.weight: GGUF stores (w + 1) for every norm except linear_attn.norm.weight
+    XF_SSMA,      // A_log -> -exp(A_log), then V-heads reorder (32, head_dim 1)
+    XF_G32,       // 32-element V-head reorder (in_proj_a/b rows, dt_bias; head_dim 1)
+    XF_CONV1D,    // conv1d: V channel rows [4096:8192] reordered (32 heads x 128)
+    XF_QKV_V,     // in_proj_qkv: V output rows [4096:8192] reordered (32 heads x 128)
+    XF_GATE,      // in_proj_z: all 4096 output rows reordered (32 heads x 128)
+    XF_OUT_COLS,  // out_proj: input columns (4096) reordered (32 heads x 128)
+};
+
+// grouped (k-major) -> tiled (v-major) V-head reorder along rows [row0, row0+nrows):
+//   out[(v*K + k)*hd + d] = in[(k*VP + v)*hd + d],  nrows == K * VP * hd
+inline void reorder_v_heads_rows(std::vector<float>& data, size_t row0, size_t nrows,
+                                 size_t row_len, int K, int VP, int hd) {
+    if ((size_t)K * (size_t)VP * (size_t)hd != nrows) return;
+    if ((row0 + nrows) * row_len > data.size()) return;
+    std::vector<float> tmp(data.begin() + (std::ptrdiff_t)(row0 * row_len),
+                           data.begin() + (std::ptrdiff_t)((row0 + nrows) * row_len));
+    for (int k = 0; k < K; ++k)
+        for (int v = 0; v < VP; ++v)
+            for (int d = 0; d < hd; ++d) {
+                const size_t in_row = ((size_t)k * (size_t)VP + (size_t)v) * (size_t)hd + (size_t)d;
+                const size_t out_row = ((size_t)v * (size_t)K + (size_t)k) * (size_t)hd + (size_t)d;
+                std::memcpy(&data[(row0 + out_row) * row_len], &tmp[in_row * row_len],
+                            row_len * sizeof(float));
+            }
+}
+
+// same reorder along the columns of each row (row_len == K * VP * hd)
+inline void reorder_v_heads_cols(std::vector<float>& data, size_t nrows, size_t row_len,
+                                 int K, int VP, int hd) {
+    if ((size_t)K * (size_t)VP * (size_t)hd != row_len) return;
+    std::vector<float> tmp(row_len);
+    for (size_t r = 0; r < nrows && (r + 1) * row_len <= data.size(); ++r) {
+        float* row = data.data() + r * row_len;
+        std::memcpy(tmp.data(), row, row_len * sizeof(float));
+        for (int k = 0; k < K; ++k)
+            for (int v = 0; v < VP; ++v)
+                for (int d = 0; d < hd; ++d) {
+                    const size_t in_col = ((size_t)k * (size_t)VP + (size_t)v) * (size_t)hd + (size_t)d;
+                    const size_t out_col = ((size_t)v * (size_t)K + (size_t)k) * (size_t)hd + (size_t)d;
+                    row[out_col] = tmp[in_col];
+                }
+    }
+}
+
 // How a canonical tensor maps onto its FITQ2 source record.
 struct CanonicalSource {
     std::string fitq_name;     // manifest key of the source tensor
@@ -34,12 +85,13 @@ struct CanonicalSource {
     int  conv1d_channels = 0;  // >0: FITQ [C, 1, D] -> canonical [D, C] (ssm_conv1d.weight)
     int  row_offset = -1;      // >=0: take rows [row_offset, row_offset + row_count) of a fused record
     int  row_count = 0;        //      (indexer.index_qk_proj: q = 512 rows, k = 128 rows) before transposing
+    int  xform = XF_NONE;      // llama.cpp HF->GGUF conversion transform (see enum Xform)
 };
 
 // Resolve "blk.<N>.<suffix>" / "output.weight" / "token_embd.weight".
 inline bool canonical_source(const std::string& canonical, CanonicalSource& out) {
     out = CanonicalSource{};
-    struct Entry { const char* canon; const char* fitq; bool tr; int conv; int roff; int rcnt; };
+    struct Entry { const char* canon; const char* fitq; bool tr; int conv; int roff; int rcnt; int xf; };
     // Non-layer tensors (the model-level hyper-connection mixer + lm_head + PLE block).
     static const Entry kTop[] = {
         {nullptr, nullptr, false, 0, -1, 0}
@@ -65,6 +117,7 @@ inline bool canonical_source(const std::string& canonical, CanonicalSource& out)
     }
     if (canonical == "output_hc_norm.weight") {
         out.fitq_name = "model.language_model.hyper_connection_mixer.hc_norm.weight";
+        out.xform = XF_ADD1;
         return true;
     }
     if (canonical.rfind("blk.", 0) != 0) return false;
@@ -76,47 +129,47 @@ inline bool canonical_source(const std::string& canonical, CanonicalSource& out)
     const std::string p = "model.language_model.layers." + layer + ".";
     static const Entry kMap[] = {
         // GDN (linear attention) layers
-        {"attn_qkv.weight",     "linear_attn.in_proj_qkv.weight",  true,  0, -1, 0},
-        {"attn_gate.weight",    "linear_attn.in_proj_z.weight",    true,  0, -1, 0},
-        {"ssm_out.weight",      "linear_attn.out_proj.weight",     true,  0, -1, 0},
-        {"ssm_conv1d.weight",   "linear_attn.conv1d.weight",       false, 8192, -1, 0},
-        {"ssm_a",               "linear_attn.A_log",               false, 0, -1, 0},
-        {"ssm_dt.bias",         "linear_attn.dt_bias",             false, 0, -1, 0},
-        {"ssm_alpha.weight",    "linear_attn.in_proj_a.weight",    true,  0, -1, 0},
-        {"ssm_beta.weight",     "linear_attn.in_proj_b.weight",    true,  0, -1, 0},
-        {"ssm_norm.weight",     "linear_attn.norm.weight",         false, 0, -1, 0},
+        {"attn_qkv.weight",     "linear_attn.in_proj_qkv.weight",  true,  0, -1, 0, XF_QKV_V},
+        {"attn_gate.weight",    "linear_attn.in_proj_z.weight",    true,  0, -1, 0, XF_GATE},
+        {"ssm_out.weight",      "linear_attn.out_proj.weight",     true,  0, -1, 0, XF_OUT_COLS},
+        {"ssm_conv1d.weight",   "linear_attn.conv1d.weight",       false, 8192, -1, 0, XF_CONV1D},
+        {"ssm_a",               "linear_attn.A_log",               false, 0, -1, 0, XF_SSMA},
+        {"ssm_dt.bias",         "linear_attn.dt_bias",             false, 0, -1, 0, XF_G32},
+        {"ssm_alpha.weight",    "linear_attn.in_proj_a.weight",    true,  0, -1, 0, XF_G32},
+        {"ssm_beta.weight",     "linear_attn.in_proj_b.weight",    true,  0, -1, 0, XF_G32},
+        {"ssm_norm.weight",     "linear_attn.norm.weight",         false, 0, -1, 0, XF_NONE},
         // QSA (full attention + indexer) layers; the indexer q/k projection is fused (q 512 + k 128 rows)
-        {"attn_q.weight",       "self_attn.q_proj.weight",         true,  0, -1, 0},
-        {"attn_k.weight",       "self_attn.k_proj.weight",         true,  0, -1, 0},
-        {"attn_v.weight",       "self_attn.v_proj.weight",         true,  0, -1, 0},
-        {"attn_output.weight",  "self_attn.o_proj.weight",         true,  0, -1, 0},
-        {"attn_q_norm.weight",  "self_attn.q_norm.weight",         false, 0, -1, 0},
-        {"attn_k_norm.weight",  "self_attn.k_norm.weight",         false, 0, -1, 0},
-        {"indexer.q_proj.weight", "self_attn.indexer.index_qk_proj.weight", true, 0, 0, 512},
-        {"indexer.k_proj.weight", "self_attn.indexer.index_qk_proj.weight", true, 0, 512, 128},
-        {"indexer.q_norm.weight", "self_attn.indexer.q_layernorm.weight", false, 0, -1, 0},
-        {"indexer.k_norm.weight", "self_attn.indexer.k_layernorm.weight", false, 0, -1, 0},
+        {"attn_q.weight",       "self_attn.q_proj.weight",         true,  0, -1, 0, XF_NONE},
+        {"attn_k.weight",       "self_attn.k_proj.weight",         true,  0, -1, 0, XF_NONE},
+        {"attn_v.weight",       "self_attn.v_proj.weight",         true,  0, -1, 0, XF_NONE},
+        {"attn_output.weight",  "self_attn.o_proj.weight",         true,  0, -1, 0, XF_NONE},
+        {"attn_q_norm.weight",  "self_attn.q_norm.weight",         false, 0, -1, 0, XF_ADD1},
+        {"attn_k_norm.weight",  "self_attn.k_norm.weight",         false, 0, -1, 0, XF_ADD1},
+        {"indexer.q_proj.weight", "self_attn.indexer.index_qk_proj.weight", true, 0, 0, 512, XF_NONE},
+        {"indexer.k_proj.weight", "self_attn.indexer.index_qk_proj.weight", true, 0, 512, 128, XF_NONE},
+        {"indexer.q_norm.weight", "self_attn.indexer.q_layernorm.weight", false, 0, -1, 0, XF_ADD1},
+        {"indexer.k_norm.weight", "self_attn.indexer.k_layernorm.weight", false, 0, -1, 0, XF_ADD1},
         // shared (all layers)
-        {"ffn_gate_inp.weight", "mlp.gate.weight",                 true,  0, -1, 0},
-        {"ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", true, 0, -1, 0},
-        {"ffn_up_shexp.weight",   "mlp.shared_expert.up_proj.weight",   true, 0, -1, 0},
-        {"ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", true, 0, -1, 0},
-        {"ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight",  false, 0, -1, 0},
-        {"hc_attn_norm.weight",  "attn_hyper_connection.hc_norm.weight",             false, 0, -1, 0},
-        {"hc_attn_down.weight",  "attn_hyper_connection.input_mix_weight_down.weight", true, 0, -1, 0},
-        {"hc_attn_up.weight",    "attn_hyper_connection.input_mix_weight_up.weight",   true, 0, -1, 0},
-        {"hc_attn_inject.weight","attn_hyper_connection.block_inject_weight.weight",   true, 0, -1, 0},
-        {"hc_ffn_norm.weight",   "mlp_hyper_connection.hc_norm.weight",             false, 0, -1, 0},
-        {"hc_ffn_down.weight",   "mlp_hyper_connection.input_mix_weight_down.weight", true, 0, -1, 0},
-        {"hc_ffn_up.weight",     "mlp_hyper_connection.input_mix_weight_up.weight",   true, 0, -1, 0},
-        {"hc_ffn_inject.weight", "mlp_hyper_connection.block_inject_weight.weight",   true, 0, -1, 0},
+        {"ffn_gate_inp.weight", "mlp.gate.weight",                 true,  0, -1, 0, XF_NONE},
+        {"ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", true, 0, -1, 0, XF_NONE},
+        {"ffn_up_shexp.weight",   "mlp.shared_expert.up_proj.weight",   true, 0, -1, 0, XF_NONE},
+        {"ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", true, 0, -1, 0, XF_NONE},
+        {"ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight",  false, 0, -1, 0, XF_NONE},
+        {"hc_attn_norm.weight",  "attn_hyper_connection.hc_norm.weight",             false, 0, -1, 0, XF_ADD1},
+        {"hc_attn_down.weight",  "attn_hyper_connection.input_mix_weight_down.weight", true, 0, -1, 0, XF_NONE},
+        {"hc_attn_up.weight",    "attn_hyper_connection.input_mix_weight_up.weight",   true, 0, -1, 0, XF_NONE},
+        {"hc_attn_inject.weight","attn_hyper_connection.block_inject_weight.weight",   true, 0, -1, 0, XF_NONE},
+        {"hc_ffn_norm.weight",   "mlp_hyper_connection.hc_norm.weight",             false, 0, -1, 0, XF_ADD1},
+        {"hc_ffn_down.weight",   "mlp_hyper_connection.input_mix_weight_down.weight", true, 0, -1, 0, XF_NONE},
+        {"hc_ffn_up.weight",     "mlp_hyper_connection.input_mix_weight_up.weight",   true, 0, -1, 0, XF_NONE},
+        {"hc_ffn_inject.weight", "mlp_hyper_connection.block_inject_weight.weight",   true, 0, -1, 0, XF_NONE},
         // PLE block (lives on layer 1 in the canonical layout)
-        {"ple_key.weight",       "ple.key_proj.weight",            true,  0, -1, 0},
-        {"ple_value.weight",     "ple.value_proj.weight",          true,  0, -1, 0},
-        {"ple_conv1d.weight",    "ple.conv1d.weight",              false, 8192, -1, 0},
-        {"ple_norm_conv.weight","ple.norm_conv.weight",            false, 0, -1, 0},
-        {"ple_norm_key.weight", "ple.norm_key.weight",             false, 0, -1, 0},
-        {"ple_norm_query.weight","ple.norm_query.weight",          false, 0, -1, 0},
+        {"ple_key.weight",       "ple.key_proj.weight",            true,  0, -1, 0, XF_NONE},
+        {"ple_value.weight",     "ple.value_proj.weight",          true,  0, -1, 0, XF_NONE},
+        {"ple_conv1d.weight",    "ple.conv1d.weight",              false, 8192, -1, 0, XF_NONE},
+        {"ple_norm_conv.weight","ple.norm_conv.weight",            false, 0, -1, 0, XF_ADD1},
+        {"ple_norm_key.weight", "ple.norm_key.weight",             false, 0, -1, 0, XF_ADD1},
+        {"ple_norm_query.weight","ple.norm_query.weight",          false, 0, -1, 0, XF_ADD1},
     };
     for (const Entry& e : kMap) {
         if (suffix == e.canon) {
@@ -125,6 +178,7 @@ inline bool canonical_source(const std::string& canonical, CanonicalSource& out)
             out.conv1d_channels = e.conv;
             out.row_offset = e.roff;
             out.row_count = e.rcnt;
+            out.xform = e.xf;
             return true;
         }
     }
@@ -243,11 +297,57 @@ inline bool decode_canonical_f32(const Fitq2ModelArchive& ar, const std::string&
                 err = "unsupported exact dtype " + dt + " for " + cs.fitq_name;
                 return false;
             }
+        } else if (rec.kind == Fitq2Kind::Int8Row) {
+            // embed_tokens.weight: per-row f16 scale + 2048 signed bytes (value = scale * (q - 128))
+            std::vector<uint16_t> bf;
+            ar.dequant_int8row_all_to_bf16(cs.fitq_name, bf);
+            src.resize(bf.size());
+            for (size_t i = 0; i < bf.size(); ++i) {
+                uint32_t f = (uint32_t) bf[i] << 16;
+                std::memcpy(&src[i], &f, 4);
+            }
         } else {
             err = "unsupported FITQ2 kind for " + cs.fitq_name;
             return false;
         }
-        // FITQ layout: shape[0] rows x shape[1] cols (row-major). 1-D records keep it flat.
+        // FITQ stores a matrix [N, K] row-major (fitq_linear_f32: shape[0] = N output rows,
+        // shape[1] = K input columns, row-major).  The engine's WeightRef is ggml order: ne0 = K
+        // (contiguous), ne1 = N — the SAME memory, so NO data moves; only the engine dims are
+        // (K, N).  (layout.cpp: attn_qkv ne0 = n_embd, ne1 = ssm_conv_channels.)  The `transpose`
+        // flag now only documents that the matrix is the [N, K] shape; data must not be transposed.
+        // 1-D records keep it flat; a [1, K] record is the 1-D vector of K elements
+        // (ffn_gate_inp_shexp.weight: 2048 elements, ne0 = 2048, ne1 = 0).
+        (void) cs.transpose;
+        // llama.cpp conversion transforms (see enum Xform)
+        switch (cs.xform) {
+            case XF_ADD1:
+                for (float& v : src) v += 1.0f;
+                break;
+            case XF_SSMA: {
+                for (float& v : src) v = -std::exp(v);
+                const size_t row_len = rec.shape.size() >= 2 ? (size_t)rec.shape[1] : 1u;
+                reorder_v_heads_rows(src, 0, 32, row_len, 16, 2, 1);
+                break;
+            }
+            case XF_G32: {
+                const size_t row_len = rec.shape.size() >= 2 ? (size_t)rec.shape[1] : 1u;
+                reorder_v_heads_rows(src, 0, 32, row_len, 16, 2, 1);
+                break;
+            }
+            case XF_CONV1D:
+                reorder_v_heads_rows(src, 4096, 4096, (size_t)rec.shape[2], 16, 2, 128);
+                break;
+            case XF_QKV_V:
+                reorder_v_heads_rows(src, 4096, 4096, (size_t)rec.shape[1], 16, 2, 128);
+                break;
+            case XF_GATE:
+                reorder_v_heads_rows(src, 0, 4096, (size_t)rec.shape[1], 16, 2, 128);
+                break;
+            case XF_OUT_COLS:
+                reorder_v_heads_cols(src, (size_t)rec.shape[0], (size_t)rec.shape[1], 16, 2, 128);
+                break;
+            default: break;
+        }
         if (rec.shape.size() < 2) {
             canon_shape = { (int64_t)src.size() };
             out = std::move(src);
@@ -268,27 +368,20 @@ inline bool decode_canonical_f32(const Fitq2ModelArchive& ar, const std::string&
             sp = sliced.data();
             rr = (size_t)cs.row_count;
         }
-        if (cs.conv1d_channels > 0 && rec.shape.size() == 3) {
-            // [C, 1, D] -> canonical [D, C]
-            const size_t C = (size_t)rec.shape[0], D = (size_t)rec.shape[2];
-            if (C * D != src.size()) { err = "conv1d shape mismatch for " + canonical; return false; }
-            out.assign(C * D, 0.f);
-            for (size_t cc = 0; cc < C; ++cc)
-                for (size_t d = 0; d < D; ++d)
-                    out[d * C + cc] = src[cc * D + d];
-            canon_shape = { (int64_t)D, (int64_t)C };
+        if (rec.shape.size() == 3 && cs.conv1d_channels > 0) {
+            // nn.Conv1d depthwise weight [D, 1, K] -> engine ne0 = K, ne1 = D (memory unchanged)
+            const size_t D = (size_t)rec.shape[0], Kk = (size_t)rec.shape[2];
+            if (D * Kk != src.size()) { err = "conv1d shape mismatch for " + canonical; return false; }
+            canon_shape = { (int64_t)Kk, (int64_t)D };
+            out = std::move(src);
             return true;
         }
-        if (cs.transpose) {
-            // FITQ [rr, cols] -> canonical [cols, rr]
-            out.assign(rr * c, 0.f);
-            for (size_t i = 0; i < rr; ++i)
-                for (size_t j = 0; j < c; ++j)
-                    out[j * rr + i] = sp[i * c + j];
-            canon_shape = { (int64_t)c, (int64_t)rr };
+        if (rr == 1) {
+            canon_shape = { (int64_t)c };
+            if (cs.row_offset >= 0) out = std::move(sliced); else out = std::move(src);
             return true;
         }
-        canon_shape = { (int64_t)rr, (int64_t)c };
+        canon_shape = { (int64_t)c, (int64_t)rr };
         if (cs.row_offset >= 0) out = std::move(sliced); else out = std::move(src);
         return true;
     } catch (const std::exception& e) {

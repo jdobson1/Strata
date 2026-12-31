@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
         if (L == 1) for (const char* s : ple) names.push_back(pfx + s);
     }
     for (const char* s : {"output.weight", "output_hc_down.weight", "output_hc_norm.weight",
-                          "output_hc_up.weight"})
+                          "output_hc_up.weight", "token_embd.weight"})
         names.push_back(s);
     std::sort(names.begin(), names.end());
     std::printf("canonical dense tensors: %zu (layers: %d GDN, %d QSA)\n", names.size(), n_gdn, n_qsa);

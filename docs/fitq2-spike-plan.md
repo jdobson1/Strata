@@ -159,3 +159,62 @@ Expert seams (all in the fork):
   shards, or add a FITQ PLE reader to the engine.
 - `token_embd.weight`: FITQ `embed_tokens` is int8row; decode to BF16 and append to the dense pack
   (warpgrid: `fitq_embed_int8row_bf16_kernel`; host decode in fitq2_format.hpp).
+
+## P2.4 — FITQ2 pack SERVES correct output (2026-12-30 night)
+
+Port 8090 runs `qwen4-35b-a3b-fitq2-2.75bpw` on the q4_lite engine again, now with
+correct text: "The capital of France is Paris." (33-39 tok/s generate, 41.7 tok/s on a
+400-token code answer with speculation accepting 37/75 drafts) on the RX 9060 XT (gfx1200, GPU1).
+
+### Root cause of the earlier NaN / mojibake: missing HF->GGUF conversion transforms
+
+The engine's `blk.N.*` pack rows are in **llama.cpp GGUF-converted order**, while a FITQ v2
+archive keeps the base model's **HF order**. `conversion/qwen.py` (Qwen3NextModel +
+`_LinearAttentionVReorderBase`, used by `conversion/qwen4exp.py`) applies, with
+`linear_num_key_heads 16`, `linear_num_value_heads 32`, `linear_key_head_dim 128`,
+`linear_value_head_dim 128` (K=16, VP=2):
+
+* `norm.weight` -> `w + 1` for every `*norm.weight` **except** `linear_attn.norm.weight`
+  (ssm_norm); `ple.norm_conv/norm_key/norm_query` and `indexer.q_layernorm/k_layernorm` too.
+* `linear_attn.A_log` -> `-exp(A_log)` (canonical `blk.N.ssm_a`).
+* GDN V-head reorder, grouped (k-major) -> tiled (v-major)
+  `out[(v*K + k)*hd + d] = in[(k*VP + v)*hd + d]`:
+  `in_proj_a` (ssm_alpha rows), `in_proj_b` (ssm_beta rows), `dt_bias` (32),
+  `conv1d` V channel rows `[4096:8192]` (hd 128), `in_proj_qkv` V output rows `[4096:8192]`
+  (attn_qkv, hd 128), `in_proj_z` all 4096 rows (attn_gate, hd 128),
+  `out_proj` input columns 4096 (ssm_out, hd 128).  `ple.conv1d` is NOT reordered
+  (name is not `linear_attn.*`). QSA layers (`self_attn.*`) are never reordered.
+
+Implemented as `enum Xform` + `reorder_v_heads_rows/cols` in `fitq2_canonical.hpp`
+(XF_ADD1, XF_SSMA, XF_G32, XF_CONV1D, XF_QKV_V, XF_GATE, XF_OUT_COLS).
+Verification: every canonical dense row compared numerically against the IQ3_S pack
+(Unsloth UD, same base model) -- `corr 1.000000`, `maxdiff 0.0` after the fix
+(30 layers x {ssm_a, ssm_dt.bias, ssm_alpha, ssm_beta, ssm_conv1d}, all norm groups, and the
+previously exact groups unchanged).  Before the fix: 150 GDN tensors + 83 norm tensors wrong.
+
+Isolation ladder used (all on the same engine binary, prompt "What is The capital of France?"):
+* IQ3_S pack -> "The capital of France is **Paris"  (reference, works)
+* IQ3 pack dense + FITQ experts.bin (Q4_K) + FITQ native_experts.txt -> same answer
+  => the Q4_K expert blob (`[gate|up|down]` rows, v1 native_experts.txt) is correct
+* FITQ dense rows + IQ3 native dense + FITQ experts -> garbage  => dense rows were the bug.
+
+### Serving setup (port 8090)
+
+* pack `/home/jeffadmin/models/qwen4-fitq2/pack`: `dense.bin` (5,654,073,856 B), `index.txt`
+  with the 250 native-served projection matrices rewritten to zero-byte placeholder rows
+  (`code_bits == 0`), `experts.bin` (Q4_K, 40x256x1,769,472 B), `native_experts.txt` (v1),
+  `tokenizer/` (copied from the IQ3_S pack).
+* `trunk40-fitq.gguf` (4,347,804,096 B) = `fitq2_native_gguf.py <pack> trunk40-iq3_s.gguf out`:
+  metadata from the IQ3 trunk GGUF, the 250 native matrices re-quantized Q8_0 from the fixed
+  FITQ BF16 rows, token_embd/output BF16.  Passed as `--native` and `--native-dense-gguf`.
+* PLE: `--ple-gguf` = the IQ3_S UD shard 2 (`per_layer_token_embd.weight`).
+* gfx1200 rocBLAS/hipBLASLt Tensile data only exists in `/opt/rocm/core-10.2/lib`:
+  profile `lib_dirs=['/opt/rocm/core-10.2/lib']`, env `LD_LIBRARY_PATH`,
+  `ROCBLAS_TENSILE_LIBPATH=.../rocblas/library`, `HIPBLASLT_TENSILE_LIBDIR=.../hipblaslt/library`.
+* unit `~/.config/systemd/user/strata-fitq2-8090.service` (HIP_VISIBLE_DEVICES=1),
+  profile `~/.local/state/strata/launch/qwen4-fitq2-8090.json`
+  (`--pack ... --native trunk40-fitq.gguf --native-dense-gguf trunk40-fitq.gguf
+  --ple-gguf <shard2> --expert-profile .../expert-profile-uniform.bin --expert-cache 2048
+  --prefill 4096 --vram-reserve-mib 1280 --kv int8 --spec 2 --max-context 32768 --kv-resident 32768`).
+* CLI probe (same flags without the serve profile): prefill 6 tok 17.7 tok/s, decode 8 tok 21.8 tok/s,
+  output ids 271 760 6511 314 9338 369 2972 57590 = "The capital of France is **Paris".
