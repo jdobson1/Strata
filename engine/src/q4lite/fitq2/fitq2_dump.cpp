@@ -12,6 +12,7 @@
 // the models/qwen4 mapping) is vendored verbatim from the warpgrid reference
 // (an unmodified copy: namespaces stay ink::fitq2).
 #include "fitq2_loader.hpp"
+#include "fitq2_canonical.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -120,20 +121,38 @@ int main(int argc, char** argv) {
     }
     const std::string dir = argv[1];
     std::string tensor, out_path;
-    bool bf16 = false, quiet = false;
+    bool bf16 = false, quiet = false, canonical = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--tensor" && i + 1 < argc) tensor = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (a == "--bf16") bf16 = true;
         else if (a == "--quiet") quiet = true;
+        else if (a == "--canonical") canonical = true;
     }
     try {
         Fitq2ModelArchive ar;
         ar.open(dir, /*verify_signature=*/false, /*verify_shards=*/false);
         if (tensor.empty()) { manifest_summary(ar); return 0; }
         std::vector<float> out;
-        if (!decode_tensor(ar, tensor.c_str(), out, quiet)) return 1;
+        if (canonical) {
+            std::vector<int64_t> shape;
+            std::string err;
+            if (!strata::q4lite::fitq2::decode_canonical_f32(ar, tensor, out, shape, err)) {
+                std::fprintf(stderr, "fitq2_dump: %s\n", err.c_str());
+                return 1;
+            }
+            if (!quiet) {
+                float mn = out[0], mx = out[0], abs = 0.f;
+                for (float v : out) { mn = std::min(mn, v); mx = std::max(mx, v); abs += std::fabs(v); }
+                std::printf("%s: canonical shape=[%lld", tensor.c_str(), (long long)shape[0]);
+                for (size_t i = 1; i < shape.size(); ++i) std::printf(",%lld", (long long)shape[i]);
+                std::printf("] n=%zu min=% .6g max= % .6g absmean=% .6g\n",
+                            out.size(), mn, mx, abs / (float)out.size());
+            }
+        } else if (!decode_tensor(ar, tensor.c_str(), out, quiet)) {
+            return 1;
+        }
         if (!out_path.empty()) {
             FILE* f = std::fopen(out_path.c_str(), "wb");
             if (!f) { std::fprintf(stderr, "fitq2_dump: cannot open %s\n", out_path.c_str()); return 1; }
