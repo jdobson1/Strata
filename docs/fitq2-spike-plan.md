@@ -105,3 +105,24 @@ Non-layer: `lm_head.weight` → head; `model.language_model.embed_tokens.weight`
 - The engine's `--expert-cache 0` now means *auto*; force 0-slot with `--vram-reserve-mib`.
 - Build fix needed on v0.2.47 without hipBLASLt (this box): `own_tuning_dir()` must exist
   outside the `STRATA_HIPBLASLT_AVAILABLE` block (upstream bug in `engine/src/prefill/gemm.cu`).
+
+## P2.2 progress (2026-12-30 evening)
+
+- `fitq2_canonical.hpp`: full q4_lite map — 30 GDN layers (linear_attn.*) + 10 QSA layers
+  (3,7,11,…,39: self_attn.q/k/v/o_proj, q/k_norm, indexer.index_qk_proj split 512+128 →
+  indexer.q_proj/indexer.k_proj), layer-1 PLE block (ple_key/ple_value/ple_conv1d/ple_norm_*),
+  output_hc_down/up/norm (hyper_connection_mixer), lm_head. All shapes match layout.cpp.
+- `fitq2_pack.cpp` (`strata-fitq2-pack`-style host tool, built with g++): writes the dense pack
+  the engine loads — `dense.bin` + `index.txt` v3 (19-col rows) with engine FORM kinds
+  (2=F32 norms/ssm scalars, 5=F16 ple_conv1d, 4=BF16 everything else).
+  Run: `fitq2_pack <fitq_model_dir> <out_pack_dir>` → **900 tensors, dense.bin 4.32 GiB**
+  at `/home/jeffadmin/models/qwen4-fitq2/pack/` (index.txt 83 KB, pool 4,636,955,136 B).
+- Engine check (`Strata-src/build-gfx1100/strata --pack … --no-ple`): index parsed, the engine
+  asks for the 4.64 GB dense arena in VRAM — OOM on GPU0 because the 95B server holds it
+  (274 MiB free). Load not yet smoke-tested on a free GPU (needs 8080 or warpgrid paused).
+- NOT yet written to the pack: experts (mlp.experts.N.{down,gate_up}, 10,240 of each, mixed
+  fq codes per tensor) and the PLE ngram table (ple.ple_embedding.ngram_embedding.shard_0..127
+  [1250028,128] exact + layer_multipliers/ngram_heads_offsets/ngram_heads_vocab_sizes) —
+  the engine wants the PLE table from --ple-gguf (per_layer_token_embd.weight) and the experts
+  from a native source (native_experts.txt fmt ids = ggml types). token_embd.weight (int8row)
+  also still needs a decoder.
