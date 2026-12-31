@@ -7,11 +7,15 @@
 #pragma once
 
 #include "fitq2_loader.hpp"
+#include "json.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -29,25 +33,73 @@ using ::ink::fitq2::packed_stream_bytes;
 using ::ink::fitq2::reconstruct_unrotated_f32;
 
 // llama.cpp HF->GGUF conversion transforms (conversion/qwen.py: Qwen3NextModel +
-// _LinearAttentionVReorderBase, with linear_num_key_heads 16, linear_num_value_heads 32,
-// linear_key_head_dim 128, linear_value_head_dim 128).
+// _LinearAttentionVReorderBase, + conversion/qwen4exp.py), driven by the model's GDN dims
+// (GdnDims below, read from config.json).
 enum Xform {
     XF_NONE = 0,
     XF_ADD1,      // norm.weight: GGUF stores (w + 1) for every norm except linear_attn.norm.weight
-    XF_SSMA,      // A_log -> -exp(A_log), then V-heads reorder (32, head_dim 1)
-    XF_G32,       // 32-element V-head reorder (in_proj_a/b rows, dt_bias; head_dim 1)
-    XF_CONV1D,    // conv1d: V channel rows [4096:8192] reordered (32 heads x 128)
-    XF_QKV_V,     // in_proj_qkv: V output rows [4096:8192] reordered (32 heads x 128)
-    XF_GATE,      // in_proj_z: all 4096 output rows reordered (32 heads x 128)
-    XF_OUT_COLS,  // out_proj: input columns (4096) reordered (32 heads x 128)
+    XF_SSMA,      // A_log -> -exp(A_log), then V-heads reorder (n_v_heads, head_dim 1)
+    XF_G32,       // n_v_heads V-head reorder (in_proj_a/b rows, dt_bias; head_dim 1)
+    XF_CONV1D,    // conv1d: V channel rows [qk_rows : qk_rows + v_rows] reordered (n_v_heads x head_v_dim)
+    XF_QKV_V,     // in_proj_qkv: V output rows [qk_rows : qk_rows + v_rows] reordered
+    XF_GATE,      // in_proj_z: all v_rows output rows reordered
+    XF_OUT_COLS,  // out_proj: input columns (v_rows) reordered
 };
+
+// GDN dims the llama.cpp conversion reorder is driven by (config.json text_config):
+//   linear_num_key_heads, linear_num_value_heads, linear_key_head_dim, linear_value_head_dim.
+// Qwen4-35B-A3B: 16 key heads, 32 value heads, 128 / 128.
+struct GdnDims {
+    int n_k_heads = 16;
+    int n_v_heads = 32;
+    int head_k_dim = 128;
+    int head_v_dim = 128;
+    int n_v_per_k() const { return n_k_heads > 0 ? n_v_heads / n_k_heads : 0; }
+    size_t qk_rows() const { return 2 * (size_t)n_k_heads * (size_t)head_k_dim; }  // q + k output rows
+    size_t v_rows() const { return (size_t)n_v_heads * (size_t)head_v_dim; }
+    bool valid() const {
+        return n_k_heads > 0 && n_v_heads > 0 && head_k_dim > 0 && head_v_dim > 0 &&
+               n_v_heads % n_k_heads == 0;
+    }
+};
+
+// Read the four GDN dims from <model_dir>/config.json (text_config, or the top level).
+inline bool load_gdn_dims(const std::string& model_dir, GdnDims& out, std::string& err) {
+    const std::string path = model_dir + "/config.json";
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open " + path; return false; }
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    json::Value root;
+    try {
+        root = json::parse(text);
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return false;
+    }
+    const json::Value& tc = root.contains("text_config") ? root["text_config"] : root;
+    auto get = [&](const char* k, int& dst) -> bool {
+        if (!tc.contains(k) || !tc[k].is_number()) { err = path + ": missing " + k; return false; }
+        dst = tc[k].as_int();
+        return true;
+    };
+    GdnDims d;
+    if (!get("linear_num_key_heads", d.n_k_heads)) return false;
+    if (!get("linear_num_value_heads", d.n_v_heads)) return false;
+    if (!get("linear_key_head_dim", d.head_k_dim)) return false;
+    if (!get("linear_value_head_dim", d.head_v_dim)) return false;
+    if (!d.valid()) { err = path + ": invalid GDN dims"; return false; }
+    out = d;
+    return true;
+}
 
 // grouped (k-major) -> tiled (v-major) V-head reorder along rows [row0, row0+nrows):
 //   out[(v*K + k)*hd + d] = in[(k*VP + v)*hd + d],  nrows == K * VP * hd
 inline void reorder_v_heads_rows(std::vector<float>& data, size_t row0, size_t nrows,
                                  size_t row_len, int K, int VP, int hd) {
-    if ((size_t)K * (size_t)VP * (size_t)hd != nrows) return;
-    if ((row0 + nrows) * row_len > data.size()) return;
+    if (K <= 0 || VP <= 0 || hd <= 0 || (size_t)K * (size_t)VP * (size_t)hd != nrows)
+        throw std::runtime_error("V-head reorder: dims do not match the tensor rows");
+    if ((row0 + nrows) * row_len > data.size())
+        throw std::runtime_error("V-head reorder: rows out of range");
     std::vector<float> tmp(data.begin() + (std::ptrdiff_t)(row0 * row_len),
                            data.begin() + (std::ptrdiff_t)((row0 + nrows) * row_len));
     for (int k = 0; k < K; ++k)
@@ -63,7 +115,8 @@ inline void reorder_v_heads_rows(std::vector<float>& data, size_t row0, size_t n
 // same reorder along the columns of each row (row_len == K * VP * hd)
 inline void reorder_v_heads_cols(std::vector<float>& data, size_t nrows, size_t row_len,
                                  int K, int VP, int hd) {
-    if ((size_t)K * (size_t)VP * (size_t)hd != row_len) return;
+    if (K <= 0 || VP <= 0 || hd <= 0 || (size_t)K * (size_t)VP * (size_t)hd != row_len)
+        throw std::runtime_error("V-head reorder: dims do not match the tensor columns");
     std::vector<float> tmp(row_len);
     for (size_t r = 0; r < nrows && (r + 1) * row_len <= data.size(); ++r) {
         float* row = data.data() + r * row_len;
@@ -261,7 +314,7 @@ inline std::vector<float> decode_coded(const Fitq2ModelArchive& ar, const std::s
 // Returns false with `err` set when the name is unknown or the record cannot be decoded.
 inline bool decode_canonical_f32(const Fitq2ModelArchive& ar, const std::string& canonical,
                                  std::vector<float>& out, std::vector<int64_t>& canon_shape,
-                                 std::string& err) {
+                                 std::string& err, const GdnDims& gdn = GdnDims{}) {
     CanonicalSource cs;
     if (!canonical_source(canonical, cs)) { err = "no FITQ2 mapping for " + canonical; return false; }
     if (!ar.has(cs.fitq_name)) { err = "FITQ2 archive lacks " + cs.fitq_name; return false; }
@@ -326,25 +379,31 @@ inline bool decode_canonical_f32(const Fitq2ModelArchive& ar, const std::string&
             case XF_SSMA: {
                 for (float& v : src) v = -std::exp(v);
                 const size_t row_len = rec.shape.size() >= 2 ? (size_t)rec.shape[1] : 1u;
-                reorder_v_heads_rows(src, 0, 32, row_len, 16, 2, 1);
+                reorder_v_heads_rows(src, 0, (size_t)gdn.n_v_heads, row_len, gdn.n_k_heads,
+                                     gdn.n_v_per_k(), 1);
                 break;
             }
             case XF_G32: {
                 const size_t row_len = rec.shape.size() >= 2 ? (size_t)rec.shape[1] : 1u;
-                reorder_v_heads_rows(src, 0, 32, row_len, 16, 2, 1);
+                reorder_v_heads_rows(src, 0, (size_t)gdn.n_v_heads, row_len, gdn.n_k_heads,
+                                     gdn.n_v_per_k(), 1);
                 break;
             }
             case XF_CONV1D:
-                reorder_v_heads_rows(src, 4096, 4096, (size_t)rec.shape[2], 16, 2, 128);
+                reorder_v_heads_rows(src, gdn.qk_rows(), gdn.v_rows(), (size_t)rec.shape[2],
+                                     gdn.n_k_heads, gdn.n_v_per_k(), gdn.head_v_dim);
                 break;
             case XF_QKV_V:
-                reorder_v_heads_rows(src, 4096, 4096, (size_t)rec.shape[1], 16, 2, 128);
+                reorder_v_heads_rows(src, gdn.qk_rows(), gdn.v_rows(), (size_t)rec.shape[1],
+                                     gdn.n_k_heads, gdn.n_v_per_k(), gdn.head_v_dim);
                 break;
             case XF_GATE:
-                reorder_v_heads_rows(src, 0, 4096, (size_t)rec.shape[1], 16, 2, 128);
+                reorder_v_heads_rows(src, 0, gdn.v_rows(), (size_t)rec.shape[1], gdn.n_k_heads,
+                                     gdn.n_v_per_k(), gdn.head_v_dim);
                 break;
             case XF_OUT_COLS:
-                reorder_v_heads_cols(src, (size_t)rec.shape[0], (size_t)rec.shape[1], 16, 2, 128);
+                reorder_v_heads_cols(src, (size_t)rec.shape[0], (size_t)rec.shape[1], gdn.n_k_heads,
+                                     gdn.n_v_per_k(), gdn.head_v_dim);
                 break;
             default: break;
         }
@@ -393,9 +452,9 @@ inline bool decode_canonical_f32(const Fitq2ModelArchive& ar, const std::string&
 // Same, as BF16 words (the pack's dense.bin storage: 2 bytes/element).
 inline bool decode_canonical_bf16(const Fitq2ModelArchive& ar, const std::string& canonical,
                                   std::vector<uint16_t>& out, std::vector<int64_t>& canon_shape,
-                                  std::string& err) {
+                                  std::string& err, const GdnDims& gdn = GdnDims{}) {
     std::vector<float> f;
-    if (!decode_canonical_f32(ar, canonical, f, canon_shape, err)) return false;
+    if (!decode_canonical_f32(ar, canonical, f, canon_shape, err, gdn)) return false;
     out.resize(f.size());
     for (size_t i = 0; i < f.size(); ++i) {
         uint32_t u; std::memcpy(&u, &f[i], 4);

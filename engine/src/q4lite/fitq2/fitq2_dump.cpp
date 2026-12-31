@@ -138,7 +138,12 @@ int main(int argc, char** argv) {
         if (canonical) {
             std::vector<int64_t> shape;
             std::string err;
-            if (!strata::q4lite::fitq2::decode_canonical_f32(ar, tensor, out, shape, err)) {
+            strata::q4lite::fitq2::GdnDims gdn;
+            if (!strata::q4lite::fitq2::load_gdn_dims(dir, gdn, err)) {
+                std::fprintf(stderr, "fitq2_dump: %s\n", err.c_str());
+                return 1;
+            }
+            if (!strata::q4lite::fitq2::decode_canonical_f32(ar, tensor, out, shape, err, gdn)) {
                 std::fprintf(stderr, "fitq2_dump: %s\n", err.c_str());
                 return 1;
             }

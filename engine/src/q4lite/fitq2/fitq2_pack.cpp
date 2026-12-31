@@ -80,6 +80,16 @@ int main(int argc, char** argv) {
     Fitq2ModelArchive ar;
     ar.open(model_dir, false, false);
 
+    GdnDims gdn_dims;
+    std::string gerr;
+    if (!load_gdn_dims(model_dir, gdn_dims, gerr)) {
+        std::fprintf(stderr, "fitq2_pack: %s\n", gerr.c_str());
+        return 1;
+    }
+    std::printf("GDN dims: n_k_heads=%d n_v_heads=%d n_v_per_k=%d head_k_dim=%d head_v_dim=%d\n",
+                gdn_dims.n_k_heads, gdn_dims.n_v_heads, gdn_dims.n_v_per_k(), gdn_dims.head_k_dim,
+                gdn_dims.head_v_dim);
+
     // ---- canonical tensor list -------------------------------------------------
     std::vector<std::string> names;
     const char* gdn[] = {"attn_gate.weight", "attn_qkv.weight", "ssm_a", "ssm_alpha.weight",
@@ -130,7 +140,7 @@ int main(int argc, char** argv) {
         std::vector<float> f;
         std::vector<int64_t> shape;
         std::string err;
-        if (!decode_canonical_f32(ar, name, f, shape, err)) {
+        if (!decode_canonical_f32(ar, name, f, shape, err, gdn_dims)) {
             std::fprintf(stderr, "fitq2_pack: %s: %s\n", name.c_str(), err.c_str());
             ++nfail;
             continue;
